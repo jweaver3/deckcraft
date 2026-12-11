@@ -9,7 +9,7 @@ use deckcraft_engine::{MediaStatus, Session};
 use deckcraft_geom::Xfrm;
 use deckcraft_media::{AudioOut, ClipParams, Frame, PlayState, Player, VideoFeed, VoiceSpec, VoiceStatus};
 use deckcraft_model::{MediaClip, Presentation, Shape, ShapeId, ShapeKind};
-use egui::{Color32, CornerRadius, Rect, pos2, vec2};
+use egui::{Color32, Pos2, Rect, Stroke, Vec2, pos2, vec2};
 
 /// Video shapes that get a decoder at once; more play their sound without a picture.
 const MAX_VIDEO_FEEDS: usize = 16;
@@ -457,24 +457,45 @@ fn crop_uv(crop: [f64; 4]) -> Rect {
     Rect::from_min_max(pos2(l, t), pos2((1.0 - r).max(l + 0.01), (1.0 - b).max(t + 0.01)))
 }
 
-/// Draw the playing video frame of `id` into `rect`: letterboxed to the frame's aspect, or, when
+/// Draw the playing video frame of `id` over its shape: letterboxed to the frame's aspect, or, when
 /// the video is cropped, the cropped part stretched over the whole box as PowerPoint shows it.
-pub fn paint_frame(shapes: &mut Vec<egui::Shape>, host: &MediaHost, id: ShapeId, rect: Rect, crop: [f64; 4]) -> bool {
+/// `size` is the shape's box and `place` takes a point of that box, before rotation and flips, to
+/// the screen, so the frame turns and mirrors with the shape as its still picture does.
+pub fn paint_frame(shapes: &mut Vec<egui::Shape>, host: &MediaHost, id: ShapeId, size: Vec2, place: impl Fn(Pos2) -> Pos2, crop: [f64; 4]) -> bool {
     let Some(tex) = host.texture(id) else { return false };
-    shapes.push(egui::Shape::rect_filled(rect, CornerRadius::ZERO, Color32::BLACK));
-    if crop.iter().any(|v| *v > 0.0) {
-        let uv = tex.uv();
-        let crop = crop_uv(crop);
-        let uv = Rect::from_min_max(uv.min + crop.min.to_vec2() * uv.size(), uv.min + crop.max.to_vec2() * uv.size());
-        shapes.push(egui::Shape::image(tex.id, rect, uv, Color32::WHITE));
-        return true;
-    }
-    let (w, h) = (tex.size.width, tex.size.height);
-    let (w, h) = (w.max(1) as f32, h.max(1) as f32);
-    let k = (rect.width() / w).min(rect.height() / h);
-    let r = Rect::from_center_size(rect.center(), vec2(w * k, h * k));
-    shapes.push(egui::Shape::image(tex.id, r, tex.uv(), Color32::WHITE));
+    frame_shapes(shapes, tex.id, tex.size_vec2(), tex.uv(), size, place, crop);
     true
+}
+
+/// The black box and the frame of [`paint_frame`], each a quad placed corner by corner: `texels`
+/// is the frame texture's size, and `uv` its part of the texture `tex`.
+fn frame_shapes(
+    shapes: &mut Vec<egui::Shape>,
+    tex: egui::TextureId,
+    texels: Vec2,
+    uv: Rect,
+    size: Vec2,
+    place: impl Fn(Pos2) -> Pos2,
+    crop: [f64; 4],
+) {
+    let corners = |r: Rect| [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom()];
+    let bounds = Rect::from_min_size(Pos2::ZERO, size);
+    shapes.push(egui::Shape::convex_polygon(corners(bounds).map(&place).to_vec(), Color32::BLACK, Stroke::NONE));
+    let (area, uv) = if crop.iter().any(|v| *v > 0.0) {
+        let crop = crop_uv(crop);
+        (bounds, Rect::from_min_max(uv.min + crop.min.to_vec2() * uv.size(), uv.min + crop.max.to_vec2() * uv.size()))
+    } else {
+        let (w, h) = (texels.x.max(1.0), texels.y.max(1.0));
+        let k = (size.x / w).min(size.y / h);
+        (Rect::from_center_size(bounds.center(), vec2(w * k, h * k)), uv)
+    };
+    let mut mesh = egui::Mesh::with_texture(tex);
+    for (pos, uv) in corners(area).map(&place).into_iter().zip(corners(uv)) {
+        mesh.vertices.push(egui::epaint::Vertex { pos, uv, color: Color32::WHITE });
+    }
+    mesh.add_triangle(0, 1, 2);
+    mesh.add_triangle(0, 2, 3);
+    shapes.push(egui::Shape::mesh(mesh));
 }
 
 /// Changes whenever a GIF shows another frame (part of the slide texture's cache key).
@@ -544,6 +565,48 @@ mod tests {
         let mut buf = vec![0.0f32; 4];
         host.player.render(&mut buf, 1, 8_000);
         buf[0]
+    }
+
+    /// #2789: the playing frame turns and mirrors with its shape, as the still picture does, instead
+    /// of being drawn level over the turned box.
+    #[test]
+    fn a_playing_frame_turns_and_mirrors_with_its_shape() {
+        let tex = egui::TextureId::Managed(1);
+        let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        // Where the frame's top-left and top-right texels land on the screen for a shape placed by `x`.
+        let top_edge = |x: Xfrm, crop: [f64; 4]| {
+            let a = x.affine();
+            let place = |p: Pos2| {
+                let q = a * craft::behavior::kurbo::Point::new(f64::from(p.x), f64::from(p.y));
+                pos2(q.x as f32, q.y as f32)
+            };
+            let mut shapes = Vec::new();
+            frame_shapes(&mut shapes, tex, vec2(160.0, 90.0), uv, vec2(x.w as f32, x.h as f32), place, crop);
+            let mesh = shapes
+                .iter()
+                .find_map(|s| match s {
+                    egui::Shape::Mesh(m) if m.texture_id == tex => Some(m.clone()),
+                    _ => None,
+                })
+                .expect("the frame is drawn");
+            // Cropped from the left, the top-left vertex shows the texel 10% in.
+            let left = if crop[0] > 0.0 { pos2(0.1, 0.0) } else { uv.left_top() };
+            let at = |p: Pos2| mesh.vertices.iter().find(|v| (v.uv - p).length() < 1e-4).map(|v| v.pos).expect("a corner");
+            (at(left), at(uv.right_top()))
+        };
+        let level = Xfrm::new(100.0, 100.0, 160.0, 90.0);
+        let (left, right) = top_edge(level, [0.0; 4]);
+        assert!(right.x > left.x && (right.y - left.y).abs() < 1e-3, "a level shape plays level: {left:?} -> {right:?}");
+
+        let turned = Xfrm { rot: 90.0, ..level };
+        for crop in [[0.0; 4], [0.1, 0.0, 0.0, 0.0]] {
+            let (left, right) = top_edge(turned, crop);
+            assert!(right.y > left.y && (right.x - left.x).abs() < 1e-3, "turned a quarter, the top edge runs down: {left:?} -> {right:?}");
+        }
+
+        let mirrored = Xfrm { flip_h: true, ..level };
+        let (left, right) = top_edge(mirrored, [0.0; 4]);
+        assert!(right.x < left.x, "a flipped shape plays mirrored: {left:?} -> {right:?}");
     }
 
     #[test]

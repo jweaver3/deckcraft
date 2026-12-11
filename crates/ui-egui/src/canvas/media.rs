@@ -27,7 +27,10 @@ pub(crate) fn show_frames(app: &mut SlideApp, ui: &mut Ui, space: &CanvasSpace) 
     let mut shapes = Vec::new();
     for (id, x, clip) in crate::media::slide_media(&d.doc, d.selection.slide) {
         if clip.video {
-            crate::media::paint_frame(&mut shapes, &app.media, id, screen_rect(space, &x), clip.crop);
+            // Through the shape's own transform, so a rotated or flipped video plays turned as it shows.
+            let to_slide = x.affine();
+            let place = |p: egui::Pos2| space.view.to_screen(to_slide * Point::new(f64::from(p.x), f64::from(p.y)));
+            crate::media::paint_frame(&mut shapes, &app.media, id, vec2(x.w as f32, x.h as f32), place, clip.crop);
         }
     }
     space.paint_picture(ui.ctx(), shapes);

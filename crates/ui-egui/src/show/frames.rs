@@ -591,12 +591,15 @@ pub(crate) fn paint(frames: &ShowFrames, media: &MediaHost, doc: &Presentation, 
         if !clip.video || frame.hidden.contains(&id) {
             continue;
         }
-        let rect = if clip.full_screen && media.is_playing(id) {
-            view.rect
+        if clip.full_screen && media.is_playing(id) {
+            let screen = view.rect;
+            crate::media::paint_frame(&mut shapes, media, id, screen.size(), |p| screen.min + p.to_vec2(), clip.crop);
         } else {
-            Rect::from_points(&view.quad(kurbo::Rect::new(x.x, x.y, x.x + x.w, x.y + x.h)))
-        };
-        crate::media::paint_frame(&mut shapes, media, id, rect, clip.crop);
+            // Through the shape's own transform, so a rotated or flipped video plays turned as it shows.
+            let to_slide = x.affine();
+            let place = |p: egui::Pos2| view.to_screen(to_slide * kurbo::Point::new(f64::from(p.x), f64::from(p.y)));
+            crate::media::paint_frame(&mut shapes, media, id, egui::vec2(x.w as f32, x.h as f32), place, clip.crop);
+        }
     }
     cx.painter.extend(shapes);
     if let Some(texture) = frame.overlay.as_ref().and_then(texture) {
